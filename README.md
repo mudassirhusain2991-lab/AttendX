@@ -34,6 +34,7 @@ AttendX/
 ├── package-lock.json
 ├── start.bat
 └── README.md
+</>
 ## Installation & Setup
 
 ### 1. Install Node.js
