@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Student Database Management System</title><link rel="stylesheet" href="style.css"></head>
+<body>
+<div class="app">
+ <nav id="nav">
+  <div class="logo">🎓 StudentDB</div>
+  <a href="#dashboard" data-p="dashboard">📊 <span>Dashboard</span></a>
+  <a href="#students" data-p="students">👥 <span>Students</span></a>
+  <a href="#attendance" data-p="attendance">✅ <span>Attendance</span></a>
+  <a href="#reports" data-p="reports">📄 <span>Reports</span></a>
+  <a href="#database" data-p="database">☁️ <span>Database</span></a>
+  <div class="who" id="conn">Checking database…</div>
+ </nav>
+ <main id="view"></main>
+</div>
+<div id="modal" class="modal" hidden><div class="card modal-box">
+ <h2 id="mT">Add student</h2>
+ <label>Roll number *</label><input id="mRoll" placeholder="e.g. CS2024011">
+ <label>Full name *</label><input id="mName" placeholder="e.g. Aisha Khan">
+ <label>Email</label><input id="mEmail" type="email" placeholder="aisha@college.edu">
+ <label>Phone</label><input id="mPhone" placeholder="9876543210">
+ <div class="two"><div><label>Department *</label><select id="mDept"></select></div><div><label>Year *</label><select id="mYear"><option>1</option><option>2</option><option>3</option><option>4</option></select></div></div>
+ <div class="err" id="mErr"></div>
+ <div class="end"><button class="btn ghost" id="mCancel">Cancel</button><button class="btn" id="mSave">Save</button></div>
+</div></div>
+<div id="toast"></div>
+<script src="attendance.js"></script>
+<script src="app.js"></script></body></html>

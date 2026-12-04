@@ -1,218 +1,225 @@
-"use strict";
-/*  AttendX - attendance module (routes + business rules).
- *  Plain SQL only (works on Supabase / Neon / RDS / Cloud SQL PostgreSQL). Dates are handled as 'YYYY-MM-DD' strings. */
-const fs = require("fs"), path = require("path");
-const { buildPdf } = require("./pdf");
+/* AttendX - attendance screens (Mark, Date-wise, Percentages, History, Reports, Dashboard widgets).
+   Loaded before app.js; app.js calls window.AttendXExt(ctx) and merges the returned pages into its router. */
+window.AttendXExt = function (ctx) {
+  "use strict";
+  const { api, view, esc, toast, head, $, DEPTS } = ctx;
+  const MON = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  const DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+  const p2 = n => String(n).padStart(2, "0");
+  const ymd = d => d.getFullYear() + "-" + p2(d.getMonth() + 1) + "-" + p2(d.getDate());
+  const today = () => ymd(new Date());
+  const tomorrow = () => { const d = new Date(); d.setDate(d.getDate() + 1); return ymd(d); };
+  const fmtD = s => { const a = s.split("-"); return a[2] + " " + MON[+a[1] - 1] + " " + a[0]; };
+  const dow = s => { const a = s.split("-"); return DAYS[new Date(+a[0], +a[1] - 1, +a[2]).getDay()]; };
+  const pct = v => v == null ? "—" : v + "%";
+  const col = v => v < 75 ? "var(--bad)" : v < 85 ? "#f59e0b" : "var(--ok)";
+  const badge = s => s ? "<span class='b b-" + s.toLowerCase() + "'>" + esc(s) + "</span>" : "<span class='b b-none'>Not marked</span>";
+  const pctCell = v => v == null ? "<span class='mut'>No data</span>" : "<div class='pcell'><div class='bar'><i style='width:" + Math.min(100, v) + "%;background:" + col(v) + "'></i></div><b" + (v < 75 ? " style='color:var(--bad)'" : "") + ">" + v + "%</b></div>";
+  const deptOpts = (sel, all) => "<option value=''>" + (all || "All branches") + "</option>" + DEPTS.map(d => "<option" + (d === sel ? " selected" : "") + ">" + esc(d) + "</option>").join("");
+  const stat = (n, l, cls) => "<div class='card stat" + (cls ? " " + cls : "") + "'><div class='n'>" + n + "</div><div class='l'>" + l + "</div></div>";
+  const nameLink = s => "<a class='nl' href='#history/" + s.id + "'><b>" + esc(s.name) + "</b></a>";
+  const fail = (el, e) => { el.innerHTML = "<div class='card empty'>❌ " + esc(e.message) + "</div>"; };
+  const qs = o => Object.entries(o).filter(([, v]) => v !== "" && v != null).map(([k, v]) => encodeURIComponent(k) + "=" + encodeURIComponent(v)).join("&");
+  let timer; const debounce = (f, ms) => { clearTimeout(timer); timer = setTimeout(f, ms || 250); };
 
-const STATUSES = ["Present", "Absent", "Late"];
-/* POLICY: Present = 1 day attended. Late = counts as attended (weight 1) by default; set LATE_WEIGHT=0.5 (0..1) in .env to change.
- * Absent = 0. Days with NO record for a student are not counted at all ("Total attendance days" = days that have a record). */
-const LATE_WEIGHT = (() => { const n = parseFloat(process.env.LATE_WEIGHT); return Number.isFinite(n) && n >= 0 && n <= 1 ? n : 1; })();
-const LOW_PERCENT = 75;
-const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+  /* ---------- charts (plain SVG, no library) ---------- */
+  function donut(t) {
+    const tot = t.present + t.absent + t.late; if (!tot) return "<div class='empty' style='padding:50px 10px'>No attendance marked for this day yet</div>";
+    const r = 54, c = 2 * Math.PI * r; let off = 0;
+    const seg = (v, color) => { if (!v) return ""; const len = v / tot * c, s = "<circle cx='80' cy='80' r='" + r + "' fill='none' stroke='" + color + "' stroke-width='24' stroke-dasharray='" + len + " " + (c - len) + "' stroke-dashoffset='" + (-off) + "' transform='rotate(-90 80 80)'/>"; off += len; return s; };
+    return "<svg viewBox='0 0 160 160' style='width:100%;max-width:190px;display:block;margin:auto' role='img' aria-label='Today split'>" + seg(t.present, "var(--ok)") + seg(t.late, "#f59e0b") + seg(t.absent, "var(--bad)") +
+      "<text x='80' y='78' text-anchor='middle' font-size='26' font-weight='800' fill='currentColor'>" + tot + "</text><text x='80' y='98' text-anchor='middle' font-size='11' fill='var(--mut)'>marked</text></svg>";
+  }
+  function stacked(days) {
+    if (!days.length) return "<div class='empty'>No attendance recorded in this month yet</div>";
+    const W = 640, H = 230, L = 34, B = 28, T = 12, max = Math.max(1, ...days.map(d => d.present + d.absent + d.late)), step = (W - L - 8) / days.length, bw = Math.max(6, Math.min(30, step * .7)), ch = H - B - T;
+    let s = "<svg viewBox='0 0 " + W + " " + H + "' style='width:100%;height:auto' role='img' aria-label='Daily attendance'>";
+    [0, .5, 1].forEach(f => { const y = T + ch - f * ch; s += "<line x1='" + L + "' x2='" + (W - 6) + "' y1='" + y + "' y2='" + y + "' stroke='var(--bd)'/><text x='" + (L - 6) + "' y='" + (y + 4) + "' text-anchor='end' font-size='10' fill='var(--mut)'>" + Math.round(max * f) + "</text>"; });
+    days.forEach((d, i) => {
+      const x = L + i * step + (step - bw) / 2; let y = T + ch;
+      [["present", "var(--ok)"], ["late", "#f59e0b"], ["absent", "var(--bad)"]].forEach(([k, c]) => { const h = d[k] / max * ch; if (h > 0) { y -= h; s += "<rect x='" + x + "' y='" + y + "' width='" + bw + "' height='" + h + "' fill='" + c + "'><title>" + fmtD(d.date) + " – " + k + ": " + d[k] + "</title></rect>"; } });
+      if (days.length <= 31) s += "<text x='" + (x + bw / 2) + "' y='" + (H - 10) + "' text-anchor='middle' font-size='10' fill='var(--mut)'>" + d.date.slice(8) + "</text>";
+    });
+    return s + "</svg>";
+  }
+  function trend(list) {
+    const l = list.filter(x => x.percentage != null); if (!l.length) return "<div class='empty'>No monthly data yet</div>";
+    const W = 400, H = 200, L = 30, B = 26, T = 18, step = (W - L - 6) / l.length, bw = Math.min(34, step * .6), ch = H - B - T;
+    let s = "<svg viewBox='0 0 " + W + " " + H + "' style='width:100%;height:auto' role='img' aria-label='Monthly attendance percentage'>";
+    [0, 50, 100].forEach(v => { const y = T + ch - v / 100 * ch; s += "<line x1='" + L + "' x2='" + (W - 4) + "' y1='" + y + "' y2='" + y + "' stroke='var(--bd)'/><text x='" + (L - 5) + "' y='" + (y + 4) + "' text-anchor='end' font-size='10' fill='var(--mut)'>" + v + "</text>"; });
+    l.forEach((m, i) => { const x = L + i * step + (step - bw) / 2, h = m.percentage / 100 * ch; s += "<rect x='" + x + "' y='" + (T + ch - h) + "' width='" + bw + "' height='" + h + "' rx='4' fill='" + col(m.percentage) + "'/><text x='" + (x + bw / 2) + "' y='" + (T + ch - h - 4) + "' text-anchor='middle' font-size='10' fill='currentColor'>" + m.percentage + "</text><text x='" + (x + bw / 2) + "' y='" + (H - 8) + "' text-anchor='middle' font-size='10' fill='var(--mut)'>" + esc(m.label) + "</text>"; });
+    return s + "</svg>";
+  }
+  const legend = "<div class='legend'><span><i style='background:var(--ok)'></i>Present</span><span><i style='background:#f59e0b'></i>Late</span><span><i style='background:var(--bad)'></i>Absent</span></div>";
 
-/* ---------- small helpers ---------- */
-const pad = n => String(n).padStart(2, "0");
-const ymd = d => d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate());
-function isDate(s) { const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s || ""); if (!m) return false; const d = new Date(Date.UTC(+m[1], +m[2] - 1, +m[3])); return d.getUTCFullYear() === +m[1] && d.getUTCMonth() === +m[2] - 1 && d.getUTCDate() === +m[3]; }
-function isMonth(s) { return /^\d{4}-(0[1-9]|1[0-2])$/.test(s || ""); }
-function monthRange(m) { const [y, mo] = m.split("-").map(Number); return [m + "-01", mo === 12 ? (y + 1) + "-01-01" : y + "-" + pad(mo + 1) + "-01"]; }
-function monthLabel(m) { const [y, mo] = m.split("-").map(Number); return MONTHS[mo - 1] + " " + y; }
-const maxAllowedDate = () => { const d = new Date(); d.setDate(d.getDate() + 1); return ymd(d); }; // today + 1 day (time-zone tolerance)
-const normStatus = s => { const v = String(s || "").trim().toLowerCase(); return STATUSES.find(x => x.toLowerCase() === v) || null; };
-const num = v => Number(v) || 0;
-function percentage(present, late, total) { return total > 0 ? Math.round((present + late * LATE_WEIGHT) / total * 1000) / 10 : null; }
-function tally(rows) { const t = { total: 0, present: 0, absent: 0, late: 0 }; for (const r of rows) { t.total += r.total; t.present += r.present; t.absent += r.absent; t.late += r.late; } t.percentage = percentage(t.present, t.late, t.total); return t; }
-const csvCell = v => { let s = v == null ? "" : String(v); if (/^[=+\-@\t\r]/.test(s) && isNaN(Number(s))) s = "'" + s; return /[",\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; };
-const csvLine = a => a.map(csvCell).join(",");
+  /* ---------- Attendance page (tabs) ---------- */
+  const M = { date: today(), dept: "", q: "", rows: [], summary: null, pending: new Map() };
+  const tabs = t => "<div class='tabs noprint'>" + [["", "Mark attendance"], ["date", "Date-wise view"], ["percent", "Attendance %"]].map(([k, n]) => "<a href='#attendance" + (k ? "/" + k : "") + "' class='" + (k === t ? "on" : "") + "'>" + n + "</a>").join("") + "</div>";
+  function shell(t) { view.innerHTML = head("Attendance", "Mark attendance, view any date and track percentages") + tabs(t) + "<div id='tb2'></div>"; return $("#tb2"); }
+  const sumCards = s => "<div class='grid sm'>" + stat(s.total, "Students shown") + stat(s.present, "Present", "g-ok") + stat(s.absent, "Absent", "g-bad") + stat(s.late, "Late", "g-late") + stat(s.unmarked, "Not marked", "g-none") + "</div>";
 
-function mount(app, ctx) {
-  const { pool, needDb, h, bad, str } = ctx;
-  const must = (v, name) => { if (!isDate(v)) bad("Choose a valid " + name + " (YYYY-MM-DD)."); return v; };
-  const optDate = (v, name) => (v ? must(v, name) : "");
-  const optId = v => { const n = parseInt(v, 10); return n > 0 ? n : 0; };
-  const notFound = m => { const e = new Error(m); e.status = 404; throw e; };
+  function attendance(arg) { arg === "date" ? dateTab() : arg === "percent" ? percentTab() : markTab(); }
 
-  /* build "where" pieces for student filters; params array is shared with the caller */
-  function studentFilter(req, params) {
-    const c = [];
-    const dept = str(req.query.department || req.query.branch);
-    if (dept) { params.push(dept); c.push("s.department = $" + params.length); }
-    const q = str(req.query.q);
-    if (q) { params.push("%" + q + "%"); c.push("(s.name ilike $" + params.length + " or s.roll_no ilike $" + params.length + ")"); }
-    const sid = optId(req.query.student_id);
-    if (sid) { params.push(sid); c.push("s.id = $" + params.length); }
-    return c;
+  /* --- mark tab --- */
+  function markTab() {
+    const box = shell("");
+    box.innerHTML = "<div class='card'><div class='frow'><div><label>Date</label><input type='date' id='mDt' value='" + M.date + "' max='" + tomorrow() + "'></div>" +
+      "<div><label>Branch / Department</label><select id='mDp'>" + deptOpts(M.dept) + "</select></div><div><label>Student (name or roll no.)</label><input id='mQ2' placeholder='Search student…' value='" + esc(M.q) + "'></div></div></div>" +
+      "<div id='mSum'></div><div class='card'><div class='bulk'><span class='mut'>Mark all shown students:</span> <button class='btn ghost sm' data-all='Present'>All Present</button> <button class='btn ghost sm' data-all='Absent'>All Absent</button> <button class='btn ghost sm' data-all='Late'>All Late</button> <button class='btn ghost sm' id='mRs'>Undo changes</button>" +
+      "<span class='grow'></span><span id='pend' class='mut'></span><button class='btn' id='mSv'>Save attendance</button></div><div class='tw'><table><thead><tr><th>Roll No</th><th>Student</th><th>Branch</th><th>Year</th><th>Status</th><th>Saved</th></tr></thead><tbody id='mTb'><tr><td colspan='6' class='empty'>Loading…</td></tr></tbody></table></div></div>";
+    $("#mDt").onchange = e => { const v = e.target.value; if (!v) { e.target.value = M.date; return; } if (M.pending.size && !confirm("You have unsaved changes. Discard them and open another date?")) { e.target.value = M.date; return; } M.pending.clear(); M.date = v; markLoad(); };
+    $("#mDp").onchange = e => { M.dept = e.target.value; markLoad(); };
+    $("#mQ2").oninput = e => { M.q = e.target.value; debounce(markLoad); };
+    $("#mRs").onclick = () => { M.pending.clear(); markDraw(); };
+    document.querySelectorAll("[data-all]").forEach(b => b.onclick = () => { M.rows.forEach(r => setPend(r, b.dataset.all)); markDraw(); });
+    $("#mSv").onclick = markSave;
+    markLoad();
+  }
+  function setPend(r, st) { if (r.status === st) M.pending.delete(r.id); else M.pending.set(r.id, st); }
+  async function markLoad() {
+    try { const d = await api("/attendance?" + qs({ date: M.date, department: M.dept, q: M.q })); M.rows = d.rows; M.summary = d.summary; markDraw(); }
+    catch (e) { const t = $("#mTb"); if (t) t.innerHTML = "<tr><td colspan='6' class='empty'>❌ " + esc(e.message) + "</td></tr>"; }
+  }
+  function markDraw() {
+    if (!$("#mTb")) return;
+    $("#mSum").innerHTML = sumCards(M.summary);
+    $("#mTb").innerHTML = M.rows.length ? M.rows.map(r => {
+      const cur = M.pending.get(r.id) || r.status;
+      const seg = ["Present", "Absent", "Late"].map(s => "<label class='sg " + s[0].toLowerCase() + "'><input type='radio' name='s" + r.id + "' value='" + s + "' data-id='" + r.id + "'" + (cur === s ? " checked" : "") + "><span>" + s + "</span></label>").join("");
+      return "<tr class='" + (M.pending.has(r.id) ? "chg" : "") + "' id='r" + r.id + "'><td>" + esc(r.roll_no) + "</td><td>" + nameLink(r) + "</td><td>" + esc(r.department) + "</td><td>Year " + r.year + "</td><td><div class='seg'>" + seg + "</div></td><td>" + badge(r.status) + (r.status ? " <button class='lnk' data-clr='" + r.id + "' title='Remove this mark'>clear</button>" : "") + "</td></tr>";
+    }).join("") : "<tr><td colspan='6' class='empty'>" + (M.q || M.dept ? "No students match these filters." : "No students registered yet. Add students first.") + "</td></tr>";
+    document.querySelectorAll("#mTb input[type=radio]").forEach(i => i.onchange = () => { const r = M.rows.find(x => x.id === +i.dataset.id); setPend(r, i.value); $("#r" + r.id).classList.toggle("chg", M.pending.has(r.id)); pendInfo(); });
+    document.querySelectorAll("[data-clr]").forEach(b => b.onclick = () => markClear(+b.dataset.clr));
+    pendInfo();
+  }
+  function pendInfo() { const n = M.pending.size; $("#pend").textContent = n ? n + " unsaved change" + (n > 1 ? "s" : "") : "No unsaved changes"; $("#mSv").disabled = !n; }
+  async function markSave() {
+    if (!M.pending.size) return toast("Nothing to save – choose a status for at least one student.", 1);
+    const b = $("#mSv"); b.disabled = true; b.textContent = "Saving…";
+    try { const r = await api("/attendance/mark", { method: "POST", body: { date: M.date, records: [...M.pending].map(([student_id, status]) => ({ student_id, status })) } }); M.pending.clear(); toast("Attendance saved for " + r.saved + " student" + (r.saved > 1 ? "s" : "") + " on " + fmtD(M.date) + " ✔"); await markLoad(); }
+    catch (e) { toast(e.message, 1); }
+    b.textContent = "Save attendance"; pendInfo();
+  }
+  async function markClear(id) {
+    const r = M.rows.find(x => x.id === id); if (!confirm("Remove " + r.name + "'s mark for " + fmtD(M.date) + "?")) return;
+    try { await api("/attendance/" + id + "/" + M.date, { method: "DELETE" }); M.pending.delete(id); toast("Mark removed ✔"); markLoad(); } catch (e) { toast(e.message, 1); }
   }
 
-  const SUMS = "count(a.id) total, coalesce(sum(case when a.status = 'Present' then 1 else 0 end), 0) present, coalesce(sum(case when a.status = 'Absent' then 1 else 0 end), 0) absent, coalesce(sum(case when a.status = 'Late' then 1 else 0 end), 0) late";
-  const fixStat = r => { const o = { ...r, total: num(r.total), present: num(r.present), absent: num(r.absent), late: num(r.late) }; o.percentage = percentage(o.present, o.late, o.total); return o; };
-
-  /* per-student stats between two dates (from inclusive, to exclusive-or-inclusive handled by caller) */
-  async function studentStats(req, from, toExclusive) {
-    const params = []; let on = "a.student_id = s.id";
-    if (from) { params.push(from); on += " and a.attendance_date >= $" + params.length; }
-    if (toExclusive) { params.push(toExclusive); on += " and a.attendance_date < $" + params.length; }
-    const c = studentFilter(req, params);
-    const r = await pool().query("select s.id, s.roll_no, s.name, s.department, s.year, " + SUMS + " from students s left join attendance a on " + on + (c.length ? " where " + c.join(" and ") : "") + " group by s.id, s.roll_no, s.name, s.department, s.year order by s.name", params);
-    return r.rows.map(fixStat);
+  /* --- date-wise tab --- */
+  const W = { date: today(), dept: "", q: "", status: "" };
+  function dateTab() {
+    const box = shell("date");
+    box.innerHTML = "<div class='card'><div class='frow'><div><label>Date (calendar)</label><input type='date' id='wDt' value='" + W.date + "'></div><div><label>Branch / Department</label><select id='wDp'>" + deptOpts(W.dept) + "</select></div>" +
+      "<div><label>Status</label><select id='wSt'>" + ["", "Present", "Absent", "Late", "Unmarked"].map(s => "<option value='" + s + "'" + (s === W.status ? " selected" : "") + ">" + (s || "All statuses") + "</option>").join("") + "</select></div><div><label>Student (name or roll no.)</label><input id='wQ' placeholder='Search student…' value='" + esc(W.q) + "'></div></div></div><div id='wSum'></div><div class='card tw' id='wBody'></div>";
+    const go = () => wLoad();
+    $("#wDt").onchange = e => { if (e.target.value) { W.date = e.target.value; go(); } };
+    $("#wDp").onchange = e => { W.dept = e.target.value; go(); }; $("#wSt").onchange = e => { W.status = e.target.value; go(); };
+    $("#wQ").oninput = e => { W.q = e.target.value; debounce(go); };
+    go();
   }
-  const nextDay = d => { const [y, m, dd] = d.split("-").map(Number); return ymd(new Date(y, m - 1, dd + 1)); };
-
-  /* ---------- 1 + 2: mark attendance / date-wise ---------- */
-  app.get("/api/attendance", needDb, h(async (req, res) => {
-    const date = must(str(req.query.date), "date"), params = [date], c = studentFilter(req, params);
-    const r = await pool().query("select s.id, s.roll_no, s.name, s.department, s.year, a.status from students s left join attendance a on a.student_id = s.id and a.attendance_date = $1" + (c.length ? " where " + c.join(" and ") : "") + " order by s.name", params);
-    const all = r.rows.map(x => ({ ...x, status: x.status || null }));
-    const summary = { total: all.length, present: 0, absent: 0, late: 0, unmarked: 0 };
-    for (const x of all) { if (x.status === "Present") summary.present++; else if (x.status === "Absent") summary.absent++; else if (x.status === "Late") summary.late++; else summary.unmarked++; }
-    const want = str(req.query.status); let rows = all;
-    if (want) { const w = want.toLowerCase(); rows = all.filter(x => (x.status || "unmarked").toLowerCase() === w); }
-    res.json({ date, summary, rows });
-  }));
-
-  app.post("/api/attendance/mark", needDb, h(async (req, res) => {
-    const b = req.body || {}, date = must(str(b.date), "date");
-    if (date > maxAllowedDate()) bad("Attendance cannot be marked for a future date.");
-    if (!Array.isArray(b.records) || !b.records.length) bad("Select at least one student and a status.");
-    if (b.records.length > 2000) bad("Too many records in one request (max 2000).");
-    const map = new Map();
-    for (const r of b.records) {
-      const id = optId(r && r.student_id), st = normStatus(r && r.status);
-      if (!id) bad("Invalid student in the list."); if (!st) bad("Status must be Present, Absent or Late.");
-      map.set(id, st);
-    }
-    const client = await pool().connect();
+  async function wLoad() {
     try {
-      await client.query("begin");
-      for (const [id, st] of map) await client.query("insert into attendance (student_id, attendance_date, status) values ($1, $2, $3) on conflict (student_id, attendance_date) do update set status = excluded.status, updated_at = now()", [id, date, st]);
-      await client.query("commit");
-    } catch (e) {
-      await client.query("rollback").catch(() => {});
-      if (e.code === "23503") bad("One or more selected students no longer exist. Refresh the page and try again.");
-      throw e;
-    } finally { client.release(); }
-    res.json({ ok: true, date, saved: map.size });
-  }));
-
-  app.delete("/api/attendance/:student_id/:date", needDb, h(async (req, res) => {
-    const id = optId(req.params.student_id); if (!id) bad("Invalid student."); const date = must(req.params.date, "date");
-    const r = await pool().query("delete from attendance where student_id = $1 and attendance_date = $2", [id, date]);
-    if (!r.rowCount) notFound("No attendance was marked for that student on that date.");
-    res.json({ ok: true });
-  }));
-
-  /* ---------- 3: percentages ---------- */
-  app.get("/api/attendance/percentages", needDb, h(async (req, res) => {
-    const from = optDate(str(req.query.from), "from date"), to = optDate(str(req.query.to), "to date");
-    if (from && to && from > to) bad("'From' date must be before 'To' date.");
-    const rows = await studentStats(req, from, to ? nextDay(to) : "");
-    res.json({ late_weight: LATE_WEIGHT, low_percent: LOW_PERCENT, rows, overall: tally(rows) });
-  }));
-
-  /* ---------- 4: history ---------- */
-  app.get("/api/students/:id/history", needDb, h(async (req, res) => {
-    const id = optId(req.params.id); if (!id) bad("Invalid student.");
-    const st = (await pool().query("select id, roll_no, name, email, phone, department, year from students where id = $1", [id])).rows[0];
-    if (!st) notFound("Student not found.");
-    const all = (await pool().query("select attendance_date, status from attendance where student_id = $1 order by attendance_date desc", [id])).rows.map(x => ({ date: x.attendance_date, status: x.status }));
-    let from = optDate(str(req.query.from), "from date"), to = optDate(str(req.query.to), "to date");
-    const month = str(req.query.month), year = str(req.query.year);
-    if (month) { if (!isMonth(month)) bad("Choose a valid month."); const [a, b] = monthRange(month); from = from || a; to = to || ymd(new Date(+b.slice(0, 4), +b.slice(5, 7) - 1, 0)); }
-    else if (year) { if (!/^\d{4}$/.test(year)) bad("Choose a valid year."); from = from || year + "-01-01"; to = to || year + "-12-31"; }
-    if (from && to && from > to) bad("'From' date must be before 'To' date.");
-    const inRange = all.filter(x => (!from || x.date >= from) && (!to || x.date <= to));
-    const want = normStatus(req.query.status);
-    const records = want ? inRange.filter(x => x.status === want) : inRange;
-    const cnt = list => { const t = { total: list.length, present: 0, absent: 0, late: 0 }; for (const x of list) t[x.status.toLowerCase()]++; t.percentage = percentage(t.present, t.late, t.total); return t; };
-    const byMonth = new Map(), byYear = new Map();
-    const selYear = year || (month ? month.slice(0, 4) : String(new Date().getFullYear()));
-    for (const x of all) { const y = x.date.slice(0, 4), m = x.date.slice(0, 7); (byYear.get(y) || byYear.set(y, []).get(y)).push(x); if (y === selYear) (byMonth.get(m) || byMonth.set(m, []).get(m)).push(x); }
-    const monthly = [...byMonth.keys()].sort().map(m => ({ month: m, label: monthLabel(m), ...cnt(byMonth.get(m)) }));
-    const yearly = [...byYear.keys()].sort().reverse().map(y => ({ year: y, ...cnt(byYear.get(y)) }));
-    res.json({ student: st, filters: { from, to, status: want || "", month, year }, summary: cnt(inRange), overall: cnt(all), records, monthly, monthly_year: selYear, yearly });
-  }));
-
-  /* ---------- 5: monthly report (json / csv / pdf) ---------- */
-  async function monthlyReport(req) {
-    const month = str(req.query.month); if (!isMonth(month)) bad("Choose a valid month and year.");
-    const [from, to] = monthRange(month);
-    const students = await studentStats(req, from, to);
-    const params = [from, to], dc = [];
-    const dept = str(req.query.department || req.query.branch);
-    if (dept) { params.push(dept); dc.push("s.department = $3"); }
-    const dr = await pool().query("select a.attendance_date d, a.status, count(*) n from attendance a join students s on s.id = a.student_id where a.attendance_date >= $1 and a.attendance_date < $2" + (dc.length ? " and " + dc.join(" and ") : "") + " group by a.attendance_date, a.status order by a.attendance_date", params);
-    const dm = new Map();
-    for (const r of dr.rows) { const o = dm.get(r.d) || { date: r.d, present: 0, absent: 0, late: 0, total: 0 }; o[r.status.toLowerCase()] += num(r.n); o.total += num(r.n); dm.set(r.d, o); }
-    const daily = [...dm.values()].map(o => ({ ...o, percentage: percentage(o.present, o.late, o.total) }));
-    const tot = tally(students);
-    const bd = new Map();
-    for (const s of students) { const o = bd.get(s.department) || { department: s.department, students: 0, total: 0, present: 0, absent: 0, late: 0 }; o.students++; o.total += s.total; o.present += s.present; o.absent += s.absent; o.late += s.late; bd.set(s.department, o); }
-    const branches = [...bd.values()].sort((a, b) => a.department.localeCompare(b.department)).map(o => ({ ...o, percentage: percentage(o.present, o.late, o.total) }));
-    return { month, label: monthLabel(month), department: dept, late_weight: LATE_WEIGHT, low_percent: LOW_PERCENT,
-      summary: { students: students.length, attendance_days: daily.length, records: tot.total, present: tot.present, absent: tot.absent, late: tot.late, percentage: tot.percentage },
-      students, branches, daily };
+      const d = await api("/attendance?" + qs({ date: W.date, department: W.dept, q: W.q, status: W.status })), b = $("#wBody"); if (!b) return;
+      $("#wSum").innerHTML = "<p class='sub' style='margin:0 0 12px'>" + dow(W.date) + ", " + fmtD(W.date) + "</p>" + sumCards(d.summary);
+      b.innerHTML = "<table><thead><tr><th>Roll No</th><th>Student</th><th>Branch</th><th>Year</th><th>Status</th></tr></thead><tbody>" + (d.rows.length ? d.rows.map(r => "<tr><td>" + esc(r.roll_no) + "</td><td>" + nameLink(r) + "</td><td>" + esc(r.department) + "</td><td>Year " + r.year + "</td><td>" + badge(r.status) + "</td></tr>").join("") : "<tr><td colspan='5' class='empty'>No students match.</td></tr>") + "</tbody></table>" +
+        "<p style='margin:14px 4px 0'><a class='btn ghost sm' href='#attendance' id='wMk' style='text-decoration:none;display:inline-block'>Mark / edit attendance for this date</a></p>";
+      $("#wMk").onclick = () => { if (!M.pending.size) M.date = W.date; M.dept = W.dept; };
+    } catch (e) { fail($("#wBody") || view, e); }
   }
-  const fp = v => v == null ? "-" : v + "%";
-  app.get("/api/reports/monthly", needDb, h(async (req, res) => res.json(await monthlyReport(req))));
 
-  app.get("/api/reports/monthly.csv", needDb, h(async (req, res) => {
-    const r = await monthlyReport(req), L = [];
-    L.push(csvLine(["AttendX Monthly Attendance Report", r.label])); L.push(csvLine(["Branch", r.department || "All"]));
-    L.push(csvLine(["Late counted as", LATE_WEIGHT === 1 ? "attended (full day)" : LATE_WEIGHT + " of a day"])); L.push("");
-    L.push(csvLine(["SUMMARY"])); const s = r.summary;
-    L.push(csvLine(["Registered students", s.students])); L.push(csvLine(["Attendance days in month", s.attendance_days]));
-    L.push(csvLine(["Present", s.present])); L.push(csvLine(["Absent", s.absent])); L.push(csvLine(["Late", s.late])); L.push(csvLine(["Overall attendance %", s.percentage == null ? "" : s.percentage])); L.push("");
-    L.push(csvLine(["BRANCH-WISE"])); L.push(csvLine(["Branch", "Students", "Records", "Present", "Absent", "Late", "Attendance %"]));
-    r.branches.forEach(b => L.push(csvLine([b.department, b.students, b.total, b.present, b.absent, b.late, b.percentage == null ? "" : b.percentage]))); L.push("");
-    L.push(csvLine(["STUDENT-WISE"])); L.push(csvLine(["Roll No", "Name", "Branch", "Year", "Total days", "Present", "Absent", "Late", "Attendance %"]));
-    r.students.forEach(x => L.push(csvLine([x.roll_no, x.name, x.department, x.year, x.total, x.present, x.absent, x.late, x.percentage == null ? "" : x.percentage]))); L.push("");
-    L.push(csvLine(["DAY-WISE SUMMARY"])); L.push(csvLine(["Date", "Present", "Absent", "Late", "Total marked", "Attendance %"]));
-    r.daily.forEach(d => L.push(csvLine([d.date, d.present, d.absent, d.late, d.total, d.percentage == null ? "" : d.percentage])));
-    res.setHeader("Content-Type", "text/csv; charset=utf-8"); res.setHeader("Content-Disposition", 'attachment; filename="attendance-' + r.month + '.csv"');
-    res.send("\uFEFF" + L.join("\r\n") + "\r\n");
-  }));
+  /* --- percentage tab --- */
+  const P = { dept: "", q: "", from: "", to: "", low: false };
+  function percentTab() {
+    const box = shell("percent");
+    box.innerHTML = "<div class='card'><div class='frow'><div><label>Branch / Department</label><select id='pDp'>" + deptOpts(P.dept) + "</select></div><div><label>Student (name or roll no.)</label><input id='pQ' placeholder='Search student…' value='" + esc(P.q) + "'></div>" +
+      "<div><label>From date</label><input type='date' id='pF' value='" + P.from + "'></div><div><label>To date</label><input type='date' id='pT' value='" + P.to + "'></div></div>" +
+      "<label style='display:flex;gap:8px;align-items:center;margin-top:12px'><input type='checkbox' id='pLow' style='width:auto'" + (P.low ? " checked" : "") + "> Show only students below 75%</label></div><div id='pSum'></div><div class='card tw' id='pBody'></div><div class='note2' id='pNote'></div>";
+    $("#pDp").onchange = e => { P.dept = e.target.value; pLoad(); }; $("#pQ").oninput = e => { P.q = e.target.value; debounce(pLoad); };
+    $("#pF").onchange = e => { P.from = e.target.value; pLoad(); }; $("#pT").onchange = e => { P.to = e.target.value; pLoad(); }; $("#pLow").onchange = e => { P.low = e.target.checked; pLoad(); };
+    pLoad();
+  }
+  async function pLoad() {
+    try {
+      const d = await api("/attendance/percentages?" + qs({ department: P.dept, q: P.q, from: P.from, to: P.to })), b = $("#pBody"); if (!b) return;
+      const rows = P.low ? d.rows.filter(r => r.percentage != null && r.percentage < d.low_percent) : d.rows, o = d.overall;
+      $("#pSum").innerHTML = "<div class='grid sm'>" + stat(d.rows.length, "Students") + stat(o.present, "Present days", "g-ok") + stat(o.absent, "Absent days", "g-bad") + stat(o.late, "Late days", "g-late") + stat(pct(o.percentage), "Overall attendance") + "</div>";
+      b.innerHTML = "<table><thead><tr><th>Roll No</th><th>Student</th><th>Total days</th><th>Present</th><th>Absent</th><th>Late</th><th style='min-width:170px'>Attendance %</th></tr></thead><tbody>" +
+        (rows.length ? rows.map(r => "<tr><td>" + esc(r.roll_no) + "</td><td>" + nameLink(r) + "</td><td>" + r.total + "</td><td>" + r.present + "</td><td>" + r.absent + "</td><td>" + r.late + "</td><td>" + pctCell(r.percentage) + "</td></tr>").join("") : "<tr><td colspan='7' class='empty'>No students match.</td></tr>") + "</tbody></table>";
+      $("#pNote").innerHTML = "<b>How it is calculated:</b> Attendance % = (Present days + Late days × " + d.late_weight + ") ÷ Total attendance days × 100. " + (d.late_weight === 1 ? "A <b>Late</b> day counts as attended. " : "A <b>Late</b> day counts as " + d.late_weight + " of a day. ") +
+        "<b>Total attendance days</b> are only the days on which that student has a mark; days with no mark are not counted for or against the student. Below " + d.low_percent + "% is highlighted in red.";
+    } catch (e) { fail($("#pBody") || view, e); }
+  }
 
-  app.get("/api/reports/monthly.pdf", needDb, h(async (req, res) => {
-    const r = await monthlyReport(req), s = r.summary;
-    const blocks = [
-      { type: "heading", text: "Summary" },
-      { type: "kv", rows: [["Registered students", s.students], ["Attendance days in month", s.attendance_days], ["Present", s.present], ["Absent", s.absent], ["Late", s.late], ["Overall attendance", fp(s.percentage)],
-        ["Late counted as", LATE_WEIGHT === 1 ? "attended (full day)" : LATE_WEIGHT + " of a day"]] },
-      { type: "heading", text: "Branch-wise statistics" },
-      { type: "table", headers: ["Branch", "Students", "Records", "Present", "Absent", "Late", "Attendance"], widths: [150, 60, 60, 60, 60, 50, 75], rows: r.branches.map(b => [b.department, b.students, b.total, b.present, b.absent, b.late, fp(b.percentage)]) },
-      { type: "heading", text: "Student-wise attendance" },
-      { type: "table", headers: ["Roll No", "Name", "Branch", "Days", "P", "A", "L", "Attendance"], widths: [62, 128, 118, 36, 32, 32, 32, 75], rows: r.students.map(x => [x.roll_no, x.name, x.department, x.total, x.present, x.absent, x.late, fp(x.percentage)]) },
-      { type: "heading", text: "Day-wise summary" },
-      { type: "table", headers: ["Date", "Present", "Absent", "Late", "Marked", "Attendance"], widths: [100, 80, 80, 80, 80, 95], rows: r.daily.map(d => [d.date, d.present, d.absent, d.late, d.total, fp(d.percentage)]) }];
-    const pdf = buildPdf({ title: "Monthly Attendance Report - " + r.label, subtitle: "Branch: " + (r.department || "All") + "    |    Generated: " + new Date().toLocaleString("en-GB"), blocks });
-    res.setHeader("Content-Type", "application/pdf"); res.setHeader("Content-Disposition", 'attachment; filename="attendance-' + r.month + '.pdf"'); res.send(pdf);
-  }));
+  /* ---------- History ---------- */
+  let H = { id: 0, month: "", year: "", from: "", to: "", status: "", text: "" };
+  async function history(arg) {
+    const id = parseInt(arg, 10);
+    if (!id) { view.innerHTML = head("Attendance history", "") + "<div class='card empty'>Choose a student from the <a href='#students'>Students</a> page.</div>"; return; }
+    if (H.id !== id) H = { id, month: "", year: "", from: "", to: "", status: "", text: "" };
+    view.innerHTML = "<p class='noprint' style='margin:0 0 8px'><a href='#students'>← Back to students</a></p><div id='hBody'><div class='empty'>Loading…</div></div>";
+    hLoad(true);
+  }
+  async function hLoad(full) {
+    try {
+      const d = await api("/students/" + H.id + "/history?" + qs({ month: H.month, year: H.year, from: H.from, to: H.to, status: H.status })), s = d.student, t = d.summary;
+      if (full || !$("#hRec")) {
+        $("#hBody").innerHTML = "<h1>" + esc(s.name) + "</h1><p class='sub'>" + esc(s.roll_no) + " · " + esc(s.department) + " · Year " + s.year + (s.email ? " · " + esc(s.email) : "") + "</p>" +
+          "<div class='card'><div class='frow'><div><label>Month</label><input type='month' id='hM' value='" + H.month + "'></div><div><label>Year</label><input type='number' id='hY' min='2000' max='2100' placeholder='e.g. " + new Date().getFullYear() + "' value='" + H.year + "'></div><div><label>From</label><input type='date' id='hF' value='" + H.from + "'></div><div><label>To</label><input type='date' id='hT' value='" + H.to + "'></div>" +
+          "<div><label>Status</label><select id='hS'>" + ["", "Present", "Absent", "Late"].map(x => "<option value='" + x + "'" + (x === H.status ? " selected" : "") + ">" + (x || "All") + "</option>").join("") + "</select></div><div><label>Search in list</label><input id='hX' placeholder='date or status…' value='" + esc(H.text) + "'></div></div><p style='margin:12px 0 0'><button class='btn ghost sm' id='hC'>Clear filters</button></p></div>" +
+          "<div id='hSum'></div><div class='card tw' id='hRec'></div><div class='grid w'><div class='card tw'><b id='hMt'></b><div id='hMo'></div></div><div class='card tw'><b>Year-wise history</b><div id='hYr'></div></div></div>";
+        const re = () => hLoad(false);
+        $("#hM").onchange = e => { H.month = e.target.value; if (H.month) { H.year = ""; $("#hY").value = ""; } re(); };
+        $("#hY").onchange = e => { H.year = e.target.value; if (H.year) { H.month = ""; $("#hM").value = ""; } re(); };
+        $("#hF").onchange = e => { H.from = e.target.value; re(); }; $("#hT").onchange = e => { H.to = e.target.value; re(); }; $("#hS").onchange = e => { H.status = e.target.value; re(); };
+        $("#hX").oninput = e => { H.text = e.target.value; hDraw(); };
+        $("#hC").onclick = () => { H = { id: H.id, month: "", year: "", from: "", to: "", status: "", text: "" }; hLoad(true); };
+      }
+      H.data = d;
+      $("#hSum").innerHTML = "<div class='grid sm'>" + stat(t.total, "Attendance days") + stat(t.present, "Present", "g-ok") + stat(t.absent, "Absent", "g-bad") + stat(t.late, "Late", "g-late") + stat(pct(t.percentage), "Attendance %" + (d.filters.from || d.filters.to ? " (selected period)" : "")) + "</div>";
+      hDraw();
+      $("#hMt").textContent = "Monthly history – " + d.monthly_year;
+      $("#hMo").innerHTML = "<table><thead><tr><th>Month</th><th>Days</th><th>P</th><th>A</th><th>L</th><th>%</th></tr></thead><tbody>" + (d.monthly.length ? d.monthly.map(m => "<tr><td>" + esc(m.label) + "</td><td>" + m.total + "</td><td>" + m.present + "</td><td>" + m.absent + "</td><td>" + m.late + "</td><td>" + pct(m.percentage) + "</td></tr>").join("") : "<tr><td colspan='6' class='empty'>No records in " + d.monthly_year + "</td></tr>") + "</tbody></table>";
+      $("#hYr").innerHTML = "<table><thead><tr><th>Year</th><th>Days</th><th>P</th><th>A</th><th>L</th><th>%</th></tr></thead><tbody>" + (d.yearly.length ? d.yearly.map(y => "<tr><td>" + y.year + "</td><td>" + y.total + "</td><td>" + y.present + "</td><td>" + y.absent + "</td><td>" + y.late + "</td><td>" + pct(y.percentage) + "</td></tr>").join("") : "<tr><td colspan='6' class='empty'>No attendance yet</td></tr>") + "</tbody></table>";
+    } catch (e) { fail($("#hBody") || view, e); }
+  }
+  function hDraw() {
+    const d = H.data, el = $("#hRec"); if (!d || !el) return; const x = H.text.trim().toLowerCase();
+    const rows = d.records.filter(r => !x || (r.date + " " + fmtD(r.date) + " " + dow(r.date) + " " + r.status).toLowerCase().includes(x));
+    el.innerHTML = "<table><thead><tr><th>Date</th><th>Day</th><th>Status</th></tr></thead><tbody>" + (rows.length ? rows.map(r => "<tr><td>" + fmtD(r.date) + "</td><td>" + dow(r.date) + "</td><td>" + badge(r.status) + "</td></tr>").join("") : "<tr><td colspan='3' class='empty'>" + (d.records.length ? "Nothing matches your search." : "No attendance records for this selection.") + "</td></tr>") + "</tbody></table>";
+  }
 
-  /* ---------- 6: dashboard ---------- */
-  app.get("/api/attendance/dashboard", needDb, h(async (req, res) => {
-    const date = req.query.date ? must(str(req.query.date), "date") : ymd(new Date());
-    const month = date.slice(0, 7), [mFrom, mTo] = monthRange(month);
-    const total = num((await pool().query("select count(*) n from students")).rows[0].n);
-    const first = (() => { const [y, m] = month.split("-").map(Number); const d = new Date(y, m - 1 - 5, 1); return ymd(d); })();
-    const rows = (await pool().query("select attendance_date d, status, count(*) n from attendance where attendance_date >= $1 and attendance_date < $2 group by attendance_date, status order by attendance_date", [first, mTo])).rows;
-    const all = (await pool().query("select " + SUMS.replace(/a\./g, "") + " from attendance")).rows[0];
-    const today = { present: 0, absent: 0, late: 0 }, days = new Map(), months = new Map();
-    for (const r of rows) {
-      const k = r.status.toLowerCase(), n = num(r.n);
-      if (r.d === date) today[k] += n;
-      if (r.d >= mFrom && r.d < mTo) { const o = days.get(r.d) || { date: r.d, present: 0, absent: 0, late: 0 }; o[k] += n; days.set(r.d, o); }
-      const mo = r.d.slice(0, 7), m = months.get(mo) || { month: mo, label: monthLabel(mo), total: 0, present: 0, absent: 0, late: 0 }; m[k] += n; m.total += n; months.set(mo, m);
-    }
-    today.unmarked = Math.max(0, total - today.present - today.absent - today.late);
-    const o = fixStat(all), cur = months.get(month) || { total: 0, present: 0, absent: 0, late: 0 };
-    res.json({ date, total_students: total, today, overall: { total: o.total, present: o.present, absent: o.absent, late: o.late, percentage: o.percentage }, late_weight: LATE_WEIGHT,
-      month: { month, label: monthLabel(month), total: cur.total, present: cur.present, absent: cur.absent, late: cur.late, percentage: percentage(cur.present, cur.late, cur.total), days: [...days.values()] },
-      trend: [...months.values()].sort((a, b) => a.month < b.month ? -1 : 1).map(m => ({ month: m.month, label: m.label.slice(0, 3), total: m.total, percentage: percentage(m.present, m.late, m.total) })) });
-  }));
-}
+  /* ---------- Reports ---------- */
+  const R = { month: today().slice(0, 7), dept: "" };
+  function reports() {
+    view.innerHTML = head("Monthly attendance report", "Generate, export and print attendance reports") +
+      "<div class='card noprint'><div class='frow'><div><label>Month and year</label><input type='month' id='rM' value='" + R.month + "'></div><div><label>Branch / Department</label><select id='rD'>" + deptOpts(R.dept) + "</select></div></div>" +
+      "<p style='margin:14px 0 0;display:flex;gap:8px;flex-wrap:wrap'><a class='btn ghost' id='rCsv' style='text-decoration:none'>⬇ Export CSV</a><a class='btn ghost' id='rPdf' style='text-decoration:none'>⬇ Export PDF</a><button class='btn' id='rPr'>🖨 Print report</button></p></div><div id='rBody'><div class='empty'>Loading…</div></div>";
+    const go = () => { R.month = $("#rM").value; R.dept = $("#rD").value; if (!R.month) return; const q = qs({ month: R.month, department: R.dept }); $("#rCsv").href = "/api/reports/monthly.csv?" + q; $("#rPdf").href = "/api/reports/monthly.pdf?" + q; rLoad(); };
+    $("#rM").onchange = go; $("#rD").onchange = go; $("#rPr").onclick = () => window.print(); go();
+  }
+  async function rLoad() {
+    try {
+      const d = await api("/reports/monthly?" + qs({ month: R.month, department: R.dept })), s = d.summary, b = $("#rBody"); if (!b) return;
+      b.innerHTML = "<h2 style='margin:18px 0 4px'>" + esc(d.label) + " – " + esc(d.department || "All branches") + "</h2><p class='sub'>Late days counted as " + (d.late_weight === 1 ? "attended" : d.late_weight + " of a day") + ". Days without a mark are not counted.</p>" +
+        "<div class='grid sm'>" + stat(s.students, "Registered students") + stat(s.attendance_days, "Attendance days") + stat(s.present, "Present", "g-ok") + stat(s.absent, "Absent", "g-bad") + stat(s.late, "Late", "g-late") + stat(pct(s.percentage), "Overall attendance") + "</div>" +
+        "<div class='card'><b>Daily attendance</b>" + stacked(d.daily) + legend + "</div>" +
+        "<div class='card tw'><b>Branch-wise statistics</b><table><thead><tr><th>Branch</th><th>Students</th><th>Records</th><th>Present</th><th>Absent</th><th>Late</th><th>Attendance</th></tr></thead><tbody>" + (d.branches.length ? d.branches.map(x => "<tr><td>" + esc(x.department) + "</td><td>" + x.students + "</td><td>" + x.total + "</td><td>" + x.present + "</td><td>" + x.absent + "</td><td>" + x.late + "</td><td>" + pctCell(x.percentage) + "</td></tr>").join("") : "<tr><td colspan='7' class='empty'>No students</td></tr>") + "</tbody></table></div>" +
+        "<div class='card tw'><b>Student-wise attendance</b><table><thead><tr><th>Roll No</th><th>Student</th><th>Branch</th><th>Days</th><th>P</th><th>A</th><th>L</th><th style='min-width:170px'>Attendance</th></tr></thead><tbody>" + (d.students.length ? d.students.map(x => "<tr><td>" + esc(x.roll_no) + "</td><td>" + nameLink(x) + "</td><td>" + esc(x.department) + "</td><td>" + x.total + "</td><td>" + x.present + "</td><td>" + x.absent + "</td><td>" + x.late + "</td><td>" + pctCell(x.percentage) + "</td></tr>").join("") : "<tr><td colspan='8' class='empty'>No students</td></tr>") + "</tbody></table></div>" +
+        "<div class='card tw'><b>Monthly attendance summary (day by day)</b><table><thead><tr><th>Date</th><th>Day</th><th>Present</th><th>Absent</th><th>Late</th><th>Marked</th><th>Attendance</th></tr></thead><tbody>" + (d.daily.length ? d.daily.map(x => "<tr><td>" + fmtD(x.date) + "</td><td>" + dow(x.date) + "</td><td>" + x.present + "</td><td>" + x.absent + "</td><td>" + x.late + "</td><td>" + x.total + "</td><td>" + pct(x.percentage) + "</td></tr>").join("") : "<tr><td colspan='7' class='empty'>No attendance was marked in this month.</td></tr>") + "</tbody></table></div>";
+    } catch (e) { fail($("#rBody") || view, e); }
+  }
 
-async function migrate(pool) {
-  await pool.query(fs.readFileSync(path.join(__dirname, "migrations", "001_attendance.sql"), "utf8"));
-}
-module.exports = { mount, migrate, percentage, LATE_WEIGHT, STATUSES };
+  /* ---------- Dashboard widgets ---------- */
+  async function dashboardExtra(el) {
+    if (!el) return;
+    try {
+      const d = await api("/attendance/dashboard?date=" + today()), t = d.today;
+      el.innerHTML = "<h2 style='margin:6px 0 12px'>Attendance – " + fmtD(d.date) + "</h2><div class='grid sm'>" + stat(t.present, "Today's present", "g-ok") + stat(t.absent, "Today's absent", "g-bad") + stat(t.late, "Today's late", "g-late") + stat(t.unmarked, "Not marked today", "g-none") +
+        stat(pct(d.overall.percentage), "Overall attendance") + stat(pct(d.month.percentage), esc(d.month.label) + " attendance") + "</div>" +
+        (d.overall.total ? "" : "<div class='note2'>No attendance has been marked yet. <a href='#attendance'>Mark today's attendance →</a></div>") +
+        "<div class='grid w3'><div class='card'><b>Today</b><div style='margin-top:8px'>" + donut(t) + "</div>" + legend + "</div><div class='card'><b>" + esc(d.month.label) + " – daily overview</b>" + stacked(d.month.days) + legend + "</div><div class='card'><b>Monthly attendance %</b>" + trend(d.trend) + "</div></div>";
+    } catch (e) { el.innerHTML = "<div class='note'>Attendance statistics could not be loaded: " + esc(e.message) + "</div>"; }
+  }
+
+  return { attendance, history, reports, dashboardExtra };
+};
